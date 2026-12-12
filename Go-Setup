@@ -1,0 +1,130 @@
+package main
+import(
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"bufio"
+	"path/filepath"
+	"io"
+)
+type gsh struct{
+	name	string
+	dir		string
+}
+type cfgEntry struct{
+	path	string
+	cfg		string
+}
+type dev0 struct{
+	env		[]string
+	cl		map[string]gsh
+	cd		string
+	gd		string
+	cms		string
+	ce		cfgEntry
+}
+var ses dev0 
+var ca []string
+func ini(){
+e, err := os.ReadDir("."); 
+if err != nil {return};
+ses.cl=make(map[string]gsh)
+ca=make([]string, 0)
+for _, entry := range e {
+	if !entry.IsDir(){continue}
+		f,err:=os.ReadDir(entry.Name());if err != nil {continue};
+		for _, fntry:=range f {
+			if strings.HasSuffix(fntry.Name(), ".gsh") && !fntry.IsDir(){
+				g := gsh{dir: entry.Name(), name: fntry.Name()}
+				ses.cl[fntry.Name()]=g;
+				ca=append(ca,fntry.Name());
+				}
+			}
+		
+	}
+}
+func list(){
+fmt.Println("Place your bets")
+for _, e := range ca {fmt.Println(e)}
+}
+func runScript(a gsh) error {
+name := a.name; dir := a.dir; w:=fmt.Sprintf("%s/det", dir); s:=fmt.Sprintf("%s/%s", dir, name); 
+err := os.MkdirAll(w, 0755);if err != nil {return err};
+raw, err := os.ReadFile(s);if err != nil {return err}; txt := strings.ReplaceAll(string(raw), "\r\n", "\n");
+wd, err := os.Getwd();if err != nil {return err}; w=fmt.Sprintf("%s/%s", wd, w); ses.gd=w; ses.cd=w;
+if err := os.Chdir(w); err != nil {fmt.Println(err)}
+ses.env = os.Environ()
+for _, line := range strings.Split(txt, "\n") {
+	cms := strings.TrimSpace(line); if cms == "" || strings.HasPrefix(cms, "#") {continue}
+	if cms == "cd" || strings.HasPrefix(cms, "cd ") {
+			target := strings.TrimSpace(strings.TrimPrefix(cms, "cd"))
+			nextDir, err := resolveDir(target)
+			if err != nil { return fmt.Errorf("cd %s: %w", target, err) }
+			ses.cd = nextDir
+			fmt.Printf("\n>>> cd %s\n", ses.cd)
+			continue
+		}
+	err:=runCmd(os.ExpandEnv(cms)); if err!=nil{return err};
+	}
+base := strings.TrimSuffix(a.name, ".gsh"); c:=fmt.Sprintf("../%s.cfg", base); fmt.Println(c);
+applyCfg(c);
+return err
+}
+func resolveDir(target string) (string, error) {
+	target = strings.TrimSpace(target)
+	if target == "~" {return os.UserHomeDir()}
+	if target == "" {return ses.gd, nil}
+	if strings.HasPrefix(target, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {return "", err}
+		target = filepath.Join(home, target[2:])
+	}
+	if !filepath.IsAbs(target) { target = filepath.Join(ses.cd, target) }
+	cleaned := filepath.Clean(target)
+	info, err := os.Stat(cleaned)
+	if err != nil { return "", err }
+	if !info.IsDir() {
+		return "", fmt.Errorf("%s is not a directory", cleaned)
+	}
+	return cleaned, nil
+}
+func runCmd(cms string) error {
+fmt.Printf("\n>>> %s\n", cms);
+cmd := exec.Command("sh", "-c", cms)
+cmd.Dir = ses.cd
+cmd.Env = ses.env
+cmd.Stdin = os.Stdin
+cmd.Stdout = os.Stdout
+cmd.Stderr = os.Stderr
+return cmd.Run()
+}
+func applyCfg(cfgPath string) error {
+	raw, err := os.ReadFile(cfgPath); if err != nil { return err }
+	txt := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	for _, block := range strings.Split(txt, "\n---\n") {
+		lines := strings.Split(strings.TrimSpace(block), "\n")
+		if len(lines) == 0 || lines[0] == "" { continue }
+		header := strings.TrimSpace(lines[0]); if !strings.HasPrefix(header, "#@") { return fmt.Errorf("missing '#@ /target/path' header in %s: %q", cfgPath, header)}
+		h1:=strings.TrimSpace(strings.TrimPrefix(header, "#@"))
+		ses.ce = cfgEntry{ path: os.ExpandEnv(h1), cfg:  strings.Join(lines[1:], "\n") + "\n", }
+		fmt.Printf(">>> Writing %s\n", ses.ce.path)
+		mk := exec.Command("sudo", "mkdir", "-p", filepath.Dir(ses.ce.path)); mk.Stdin, mk.Stdout, mk.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := mk.Run(); err != nil { return err }
+		wr := exec.Command("sudo", "tee", ses.ce.path)
+		wr.Stdin = strings.NewReader(ses.ce.cfg); wr.Stdout = io.Discard; wr.Stderr = os.Stderr
+		if err := wr.Run(); err != nil { return err }
+	}
+	return nil
+}
+func main(){ 
+ini(); list();
+reader := bufio.NewReader(os.Stdin);
+for {
+	fmt.Print("~# ")
+	input, _ := reader.ReadString('\n')
+	input = strings.TrimSpace(input)
+	if strings.EqualFold(input, "q") {os.Exit(0)}; if g, ok := ses.cl[input]; ok{reader=nil; runScript(g)};
+	return
+	}
+}
